@@ -198,6 +198,8 @@ pub async fn discover(dev: &Device, duration: Duration) -> Result<Vec<Route>> {
 pub struct Dial {
     pub via: Option<String>,
     pub no_mdns: bool,
+    /// Extra addresses to try after the remembered routes, e.g. from a Mission roster.
+    pub hints: Vec<SocketAddr>,
 }
 
 impl Dial {
@@ -287,7 +289,13 @@ impl Dial {
     pub async fn node(&self, dev: &Device, peer: EndpointId) -> Result<Session> {
         let remote = peer.to_string();
         dev.member(&remote)?;
-        let (endpoint, conn, routes) = self.connect(dev, peer, dev.routes(&remote)?, NODE).await?;
+        let mut hints = dev.routes(&remote)?;
+        for h in &self.hints {
+            if !hints.contains(h) && hints.len() < 32 {
+                hints.push(*h);
+            }
+        }
+        let (endpoint, conn, routes) = self.connect(dev, peer, hints, NODE).await?;
         let mut session = Session {
             conn,
             max: MAX_FRAME,
