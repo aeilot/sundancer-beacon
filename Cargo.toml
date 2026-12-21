@@ -2,6 +2,9 @@
 name = "sundancer-beacon"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Device identity, pairing and direct QUIC connections for Sundancer"
 publish = false
 
 [dependencies]
