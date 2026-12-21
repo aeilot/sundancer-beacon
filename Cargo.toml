@@ -8,9 +8,9 @@ publish = false
 anyhow = "1"
 base64 = "0.22"
 iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
-iroh-mdns-address-lookup = "0.6.1"
-futures-util = "0.3"
-nix = { version = "0.31", features = ["fs", "user"] }
+swarm-discovery = "0.6.6"
+data-encoding = "2"
+nix = { version = "0.31", features = ["fs", "user", "net"] }
 rand = "0.10"
 rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }

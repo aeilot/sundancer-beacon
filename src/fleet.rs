@@ -285,17 +285,30 @@ impl Device {
     }
 
     pub fn pending(&self) -> Result<Vec<Pending>> {
+        Ok(self
+            .invitation_requests()?
+            .into_iter()
+            .filter_map(|(request, approved)| (!approved).then_some(request))
+            .collect())
+    }
+
+    /// An approved invitation still needs its recipient to complete the
+    /// authenticated handshake before that identity becomes a fleet member.
+    pub fn invitation_requests(&self) -> Result<Vec<(Pending, bool)>> {
         let db = connect(&self.home)?;
         let mut stmt = db.prepare(
-            "SELECT target,expires_ms FROM invitations
-            WHERE target IS NOT NULL AND approved=0 AND expires_ms>?1",
+            "SELECT target,MAX(expires_ms),approved FROM invitations
+            WHERE target IS NOT NULL AND expires_ms>?1 GROUP BY target,approved ORDER BY target",
         )?;
         Ok(stmt
             .query_map([now_ms()], |r| {
-                Ok(Pending {
-                    endpoint: r.get(0)?,
-                    expires_ms: r.get(1)?,
-                })
+                Ok((
+                    Pending {
+                        endpoint: r.get(0)?,
+                        expires_ms: r.get(1)?,
+                    },
+                    r.get(2)?,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?)
     }

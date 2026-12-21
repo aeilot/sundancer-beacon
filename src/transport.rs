@@ -3,22 +3,19 @@ use crate::{
     wire::{self, CONTROL, MAX_FRAME, Request},
 };
 use anyhow::{Result, bail, ensure};
-use futures_util::StreamExt;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
-    address_lookup::AddrFilter,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, Watcher,
     endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
 };
-use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     fs::File,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
+use swarm_discovery::{Discoverer, DropGuard};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::{sleep, timeout},
@@ -27,7 +24,9 @@ use tokio::{
 const PAIR: &[u8] = b"sundancer/pair/1";
 const NODE: &[u8] = b"sundancer/node/1";
 const SERVICE: &str = "sundancer-v1";
-const FEATURES: &[&str] = &["task", "events", "artifact"];
+const FEATURES: &[&str] = &[
+    "task", "events", "artifact", "grant", "mission", "snapshot", "pilot",
+];
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// Restrict direct candidates to LAN, loopback and existing overlay networks.
@@ -66,6 +65,7 @@ pub struct Listener {
     pub mdns: bool,
     endpoint: Endpoint,
     _lease: File,
+    _advertiser: tokio::task::JoinSet<()>,
 }
 
 impl Listener {
@@ -79,26 +79,6 @@ impl Listener {
             builder = builder.bind_addr("[::]:0")?;
         }
         let endpoint = builder.bind().await?;
-        let mut enabled = false;
-        if mdns && !addr.ip().is_loopback() {
-            let filter = AddrFilter::new(|addrs| {
-                Cow::Owned(
-                    addrs
-                        .iter()
-                        .filter(|a| matches!(a,TransportAddr::Ip(ip) if lan(ip)))
-                        .cloned()
-                        .collect(),
-                )
-            });
-            if let Ok(lookup) = MdnsAddressLookup::builder()
-                .service_name(SERVICE)
-                .addr_filter(filter)
-                .build(endpoint.id())
-            {
-                endpoint.address_lookup()?.add(lookup);
-                enabled = true;
-            }
-        }
         let mut addresses = Vec::new();
         for _ in 0..20 {
             addresses = endpoint
@@ -121,11 +101,29 @@ impl Listener {
                 .collect();
         }
         dev.remember(&dev.id().to_string(), &addresses)?;
+        let mut advertiser = tokio::task::JoinSet::new();
+        let mut enabled = false;
+        if mdns && !addr.ip().is_loopback() {
+            let mut changes = endpoint.watch_addr();
+            let _ = changes.get();
+            let mut service = announce(dev.id(), &addresses).ok();
+            enabled = service.is_some();
+            let dev = dev.clone();
+            advertiser.spawn(async move {
+                while let Ok(next) = changes.updated().await {
+                    let new: Vec<_> = next.ip_addrs().copied().filter(allowed).take(32).collect();
+                    let _ = dev.remember(&dev.id().to_string(), &new);
+                    drop(service.take());
+                    service = announce(dev.id(), &new).ok();
+                }
+            });
+        }
         Ok(Self {
             addresses,
             mdns: enabled,
             endpoint,
             _lease: lease,
+            _advertiser: advertiser,
         })
     }
 
@@ -143,46 +141,79 @@ pub struct Route {
     pub addresses: Vec<SocketAddr>,
 }
 
+// The default multicast route can be absent even when a LAN is up, for
+// example on an isolated Compose bridge. Join the group on each real LAN
+// interface and pin outbound queries there as well as announcements.
+fn multicast(id: EndpointId, bind: Option<&[SocketAddr]>) -> Result<Discoverer> {
+    use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags as Flags};
+    let interfaces: Vec<_> = getifaddrs()?
+        .filter(|iface| {
+            iface.flags.contains(Flags::IFF_UP | Flags::IFF_MULTICAST)
+                && !iface
+                    .flags
+                    .intersects(Flags::IFF_LOOPBACK | Flags::IFF_POINTOPOINT)
+        })
+        .filter_map(|iface| Some(iface.address?.as_sockaddr_in()?.ip()))
+        .filter(|ip| ip.is_private() || ip.is_link_local())
+        .filter(|ip| bind.is_none_or(|addrs| addrs.iter().any(|a| a.ip() == IpAddr::V4(*ip))))
+        .collect();
+    let name = data_encoding::BASE32_NOPAD
+        .encode(id.as_bytes())
+        .to_ascii_lowercase();
+    Ok(Discoverer::new_interactive(SERVICE.to_owned(), name)
+        .with_multicast_interfaces_v4(interfaces))
+}
+
+fn announce(id: EndpointId, routes: &[SocketAddr]) -> Result<DropGuard> {
+    let mut service = multicast(id, Some(routes))?;
+    ensure!(routes.iter().any(lan), "no LAN interface");
+    for route in routes.iter().filter(|a| lan(a)) {
+        service = service.with_addrs(route.port(), [route.ip()]);
+    }
+    Ok(service.spawn(&tokio::runtime::Handle::current())?)
+}
+
 async fn browse(
     dev: &Device,
     duration: Duration,
     target: Option<EndpointId>,
 ) -> Result<Vec<Route>> {
-    let lookup = MdnsAddressLookup::builder()
-        .advertise(false)
-        .service_name(SERVICE)
-        .build(dev.id())?;
-    let mut events = lookup.subscribe().await;
+    let (tx, mut events) = tokio::sync::mpsc::channel(64);
+    let local = dev.id();
+    let _lookup = multicast(local, None)?
+        .with_callback(move |name, peer| {
+            let Ok(id) = name.parse::<EndpointId>() else {
+                return;
+            };
+            if id == local || target.is_some_and(|t| t != id) {
+                return;
+            }
+            let addresses: Vec<_> = peer
+                .addrs()
+                .iter()
+                .map(|(ip, port)| SocketAddr::new(*ip, *port))
+                .filter(|a| a.port() != 0 && lan(a))
+                .take(32)
+                .collect();
+            let _ = tx.try_send((id, addresses));
+        })
+        .spawn(&tokio::runtime::Handle::current())?;
     let mut routes = BTreeMap::new();
     let _ = timeout(duration, async {
-        while let Some(event) = events.next().await {
-            match event {
-                DiscoveryEvent::Discovered {
-                    endpoint_info: info,
-                    ..
-                } => {
-                    let id = info.endpoint_id;
-                    if id == dev.id() || target.is_some_and(|t| t != id) {
-                        continue;
-                    }
-                    let addresses: Vec<_> = info.ip_addrs().copied().filter(lan).take(32).collect();
-                    if !addresses.is_empty() {
-                        routes.insert(
-                            id,
-                            Route {
-                                endpoint: id.to_string(),
-                                addresses,
-                            },
-                        );
-                        if target.is_some() || routes.len() >= 256 {
-                            break;
-                        }
-                    }
-                }
-                DiscoveryEvent::Expired { endpoint_id } => {
-                    routes.remove(&endpoint_id);
-                }
-                _ => {}
+        while let Some((id, addresses)) = events.recv().await {
+            if addresses.is_empty() {
+                routes.remove(&id);
+                continue;
+            }
+            routes.insert(
+                id,
+                Route {
+                    endpoint: id.to_string(),
+                    addresses,
+                },
+            );
+            if target.is_some() || routes.len() >= 256 {
+                break;
             }
         }
     })
@@ -461,7 +492,10 @@ impl Session {
 pub async fn read_request(stream: &mut RecvStream, max: usize) -> Result<(u8, Request)> {
     timeout(HANDSHAKE, async {
         let kind = stream.read_u8().await?;
-        ensure!(matches!(kind, CONTROL | wire::ARTIFACT), "invalid stream");
+        ensure!(
+            matches!(kind, CONTROL | wire::ARTIFACT | wire::EVENTS),
+            "invalid stream"
+        );
         let req: Request = wire::read(stream, max).await?;
         ensure!(
             !req.id.is_empty()

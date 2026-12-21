@@ -36,7 +36,7 @@ impl fmt::Display for Failure {
         let code = match self.code.as_str() {
             "DENIED" | "EXPIRED" | "NOT_FOUND" | "CONFLICT" | "INVALID_ARGUMENT" | "BUSY"
             | "UNSUPPORTED" | "OUTCOME_UNKNOWN" | "CURSOR_EXPIRED" | "NO_QUORUM" | "INTEGRITY"
-            | "NOT_READY" => &self.code,
+            | "NOT_READY" | "BUDGET_EXCEEDED" | "QUOTA_EXHAUSTED" => &self.code,
             _ => "REMOTE_ERROR",
         };
         f.write_str(code)
