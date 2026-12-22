@@ -45,6 +45,6 @@ Membership, script grants, snapshot shares and agent grants have separate lifeti
 
 - [Fleet state](src/fleet.rs) and [schema](src/fleet.sql) store membership, invitations and routes.
 - [Transport](src/transport.rs) handles discovery, dialing and session setup. [Wire framing](src/wire.rs) bounds protocol messages.
-- [Protocol reference](../../docs/protocol.md) describes the pairing and node streams in Chinese.
+- [Protocol reference](../../docs/protocol.md) describes the pairing and node streams.
 
 Run `cargo test --locked -p sundancer-beacon` for unit tests and `cargo test --locked -p sundancer-cli --test fleet` for real loopback processes. [Network partition tests](../../dev/m6/partition.py) require Docker Compose and a compatible Linux build.
