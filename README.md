@@ -1,50 +1,45 @@
 # Beacon
 
-Beacon gives a Sundancer device a persistent identity and connects it directly to other trusted devices. It handles discovery, pairing and authenticated QUIC sessions. [Runtime](../runtime/README.md) decides whether a particular task, file transfer or agent request is allowed.
+[![Rust CI](https://github.com/aeilot/sundancer-beacon/actions/workflows/ci.yml/badge.svg)](https://github.com/aeilot/sundancer-beacon/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/sundancer-beacon.svg)](https://crates.io/crates/sundancer-beacon)
+[API reference](https://docs.rs/sundancer-beacon) · [MIT](LICENSE)
 
-## Identify a device
+Give each installation a persistent endpoint identity, pair two devices and exchange requests over direct QUIC sessions. Beacon can discover devices on a LAN or dial a known private address. The application decides what each peer may do.
 
-Run these commands from the same Sundancer home as the local worker.
+## Get started
 
-```sh
-sundancer node id
-sundancer fleet members
-sundancer node discover --seconds 3
-```
-
-The first command prints the local public endpoint ID. Discovery shows candidates on the network. Compare the **full ID** using a channel you trust before approving membership. Names such as `@arch` are local shortcuts and an IP address can change.
-
-In [interactive pairing](../../docs/quick-start.md#pair-once), open `/pair` on both devices, select the owner on the joining device and verify both IDs before confirming. Only the owner can admit a new member. Nearby approval expires in five minutes and never creates a grant. Use **M** for manual invitations. A shell invitation made with `fleet invite --for ID` preapproves that specific identity. Always exchange invitations privately and enter them at the receiving prompt. Never paste them into an issue, script or shell argument.
-
-## Connect without multicast
-
-On a trusted private network you can use explicit routes when multicast discovery is unavailable. Start one foreground service per device. Skip `/node` while that service is running. This example binds all IPv4 interfaces. Choose an appropriate local address if you want a narrower bind.
+Add the library to a Rust project using a current stable compiler on macOS or Linux.
 
 ```sh
-sundancer node serve --bind 0.0.0.0:7400 --no-mdns
+cargo add sundancer-beacon
 ```
 
-On the joining device, use `sundancer fleet join --via HOST:7400 --no-mdns` and enter the owner's invitation at the prompt. Substitute the owner's reachable private address for `HOST`. For an untargeted invitation, the owner must check `fleet pending` and approve the full ID with `fleet approve ID`.
-
-After pairing, on the controller set `PEER` to the other device's full endpoint ID and `ADDR` to its private `IP:PORT`. The second ping checks that the verified route was saved.
+To try it from this repository, run the following command.
 
 ```sh
-sundancer remote --to "$PEER" --via "$ADDR" --no-mdns ping
-sundancer remote --to "$PEER" --no-mdns ping
+cargo run --locked --example pair
 ```
 
-A successful `/route @arch HOST:7400` also refreshes the route. Runs without an explicitly pinned address can pick up the new value on reconnect. A fixed `--route` continues to use the address supplied for the run.
+The [pair example](examples/pair.rs) creates two disposable identities, binds to loopback with discovery disabled and admits one specific peer. It checks that both devices agree on their two-member roster. No other machine or background service is needed.
 
-## Trust and recovery
+## From pairing to a session
 
-The fleet owner signs changes to the membership roster. Peers apply the latest valid roster they have received. A disconnected worker may still have an older view. Removing a member invalidates outstanding invitations. A device that leaves and rejoins needs fresh grants.
+1. Use `Device::open` with a private, durable directory for each installation. Keep the directory on one device. Copying it also copies the identity.
+2. Bind a `Listener` and service incoming connections with `Session::accept`. Compare the full endpoint IDs over a trusted channel. Network names and routes are hints.
+3. Issue a short-lived `Device::invite` for the chosen endpoint. Pass it privately to `Dial::join`. For interactive discovery, let the owner review the nearby request before finishing the join.
+4. For later requests, use `Dial::node` with the enrolled endpoint. Authorize the operation against `Session::peer` and bound request and response sizes in your application.
 
-Membership, script grants, snapshot shares and agent grants have separate lifetimes. Keep the device home private. Copying a home onto another active machine duplicates its identity. See the [security policy](../../SECURITY.md) and [recovery guide](../../docs/troubleshooting.md#a-worker-is-unreachable).
+A pairing stream can end without yielding an application session. Check the join outcome and the local roster. Do not log or commit invitation strings or identity material.
 
-## Implementation and tests
+## Development
 
-- [Fleet state](src/fleet.rs) and [schema](src/fleet.sql) store membership, invitations and routes.
-- [Transport](src/transport.rs) handles discovery, dialing and session setup. [Wire framing](src/wire.rs) bounds protocol messages.
-- [Protocol reference](../../docs/protocol.md) describes the pairing and node streams.
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo doc --locked --no-deps
+```
 
-Run `cargo test --locked -p sundancer-beacon` for unit tests and `cargo test --locked -p sundancer-cli --test fleet` for real loopback processes. [Network partition tests](../../dev/m6/partition.py) require Docker Compose and a compatible Linux build.
+This is the standalone home of `sundancer-beacon`. Its initial library source matches version 1.5.0 on crates.io. [Sundancer](https://github.com/aeilot/sundancer) uses the public crate. You can build and test this repository independently.
+
+Please include a regression test with behavioral changes. For private reports see [Security](SECURITY.md).

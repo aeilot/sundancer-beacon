@@ -1,10 +1,12 @@
 [package]
 name = "sundancer-beacon"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-description = "Device identity, pairing and direct QUIC connections for Sundancer"
+version = "1.5.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/aeilot/sundancer-beacon"
+description = "Device identities, approved pairing and direct peer-to-peer QUIC sessions"
+readme = "README.md"
+keywords = ["quic", "iroh", "peer-to-peer", "device-discovery", "sundancer"]
 publish = ["crates-io"]
 
 [dependencies]
@@ -23,3 +25,6 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 
 [dev-dependencies]
 tempfile = "3"
+
+[workspace]
+resolver = "3"
