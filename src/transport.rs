@@ -72,7 +72,7 @@ pub struct Listener {
 
 impl Listener {
     pub async fn bind(dev: &Device, addr: SocketAddr, mdns: bool) -> Result<Self> {
-        let lease = dev.lease()?;
+        let lease = Device::listener_lease(dev.home())?;
         let mut builder = base(dev)
             .clear_ip_transports()
             .bind_addr(addr)?

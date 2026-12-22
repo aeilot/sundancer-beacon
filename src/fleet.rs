@@ -214,7 +214,7 @@ impl Device {
     /// A local listener can be starting, stopped, or alive with an
     /// unresponsive control socket. Only report stopped if its lease is free.
     pub fn listener_active(&self) -> Result<bool> {
-        let file = self.listener_file()?;
+        let file = Self::lock_file(self.home(), "listener.lock")?;
         match file.try_lock() {
             Ok(()) => Ok(false),
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
@@ -224,27 +224,25 @@ impl Device {
 
     /// Serialize changes to the default worker independently from its listener.
     pub fn lifecycle_lease(&self) -> Result<File> {
-        let file = self.lock_file("node-lifecycle.lock")?;
+        let file = Self::lock_file(self.home(), "node-lifecycle.lock")?;
         file.try_lock()
             .context("another local worker change is in progress")?;
         Ok(file)
     }
 
-    fn listener_file(&self) -> Result<File> {
-        self.lock_file("listener.lock")
-    }
-
-    fn lock_file(&self, name: &str) -> Result<File> {
+    fn lock_file(home: &Path, name: &str) -> Result<File> {
         Ok(OpenOptions::new()
             .mode(0o600)
             .create(true)
             .append(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.home.join(name))?)
+            .open(home.join(name))?)
     }
 
-    pub(crate) fn lease(&self) -> Result<File> {
-        let file = self.listener_file()?;
+    /// Exclude a listener while changing an on-disk format it may be using.
+    /// The listener itself holds this lease until its endpoint shuts down.
+    pub fn listener_lease(home: &Path) -> Result<File> {
+        let file = Self::lock_file(home, "listener.lock")?;
         file.try_lock()
             .context("a node is already serving this device")?;
         Ok(file)
