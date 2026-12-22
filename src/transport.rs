@@ -1,5 +1,7 @@
 use crate::{
-    Device, Invitation, Roster, now_ms,
+    Device, Invitation, Roster,
+    fleet::Ticket,
+    now_ms,
     wire::{self, CONTROL, MAX_FRAME, Request},
 };
 use anyhow::{Result, bail, ensure};
@@ -10,7 +12,7 @@ use iroh::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -135,10 +137,55 @@ impl Listener {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Route {
     pub endpoint: String,
     pub addresses: Vec<SocketAddr>,
+    /// An unauthenticated protocol hint, never evidence of identity or approval.
+    pub nearby_pairing: bool,
+}
+
+// Compare IPs, not sockets. Two workspaces on the same machine have distinct
+// keys and ports. Include every interface, even those not used for multicast.
+fn local_ips() -> Result<BTreeSet<IpAddr>> {
+    Ok(nix::ifaddrs::getifaddrs()?
+        .filter_map(|interface| {
+            let addr = interface.address?;
+            if let Some(v4) = addr.as_sockaddr_in() {
+                Some(IpAddr::V4(v4.ip()))
+            } else {
+                Some(IpAddr::V6(addr.as_sockaddr_in6()?.ip()).to_canonical())
+            }
+        })
+        .collect())
+}
+
+fn other_lan_address(addr: &SocketAddr, local: &BTreeSet<IpAddr>) -> bool {
+    addr.port() != 0 && lan(addr) && !local.contains(&addr.ip().to_canonical())
+}
+
+impl Route {
+    /// Only for nearby discovery. Manual invitations may deliberately pair
+    /// two separate identities over loopback, e.g. in a local test lab.
+    pub async fn request_nearby(&self, dev: &Device) -> Result<JoinOffer> {
+        ensure!(self.nearby_pairing, "manual invitation required");
+        let local = local_ips()?;
+        let hints: Vec<_> = self
+            .addresses
+            .iter()
+            .copied()
+            .filter(|addr| other_lan_address(addr, &local))
+            .take(32)
+            .collect();
+        ensure!(!hints.is_empty(), "no other device on the selected route");
+        Dial {
+            hints,
+            no_mdns: true,
+            via: None,
+        }
+        .request_nearby(dev, self.endpoint.parse()?)
+        .await
+    }
 }
 
 // The default multicast route can be absent even when a LAN is up, for
@@ -165,7 +212,8 @@ fn multicast(id: EndpointId, bind: Option<&[SocketAddr]>) -> Result<Discoverer> 
 }
 
 fn announce(id: EndpointId, routes: &[SocketAddr]) -> Result<DropGuard> {
-    let mut service = multicast(id, Some(routes))?;
+    let mut service = multicast(id, Some(routes))?
+        .with_txt_attributes([("nearby".to_owned(), Some("1".to_owned()))])?;
     ensure!(routes.iter().any(lan), "no LAN interface");
     for route in routes.iter().filter(|a| lan(a)) {
         service = service.with_addrs(route.port(), [route.ip()]);
@@ -180,6 +228,7 @@ async fn browse(
 ) -> Result<Vec<Route>> {
     let (tx, mut events) = tokio::sync::mpsc::channel(64);
     let local = dev.id();
+    let own_ips = local_ips()?;
     let _lookup = multicast(local, None)?
         .with_callback(move |name, peer| {
             let Ok(id) = name.parse::<EndpointId>() else {
@@ -188,19 +237,20 @@ async fn browse(
             if id == local || target.is_some_and(|t| t != id) {
                 return;
             }
+            let nearby_pairing = peer.txt_attribute("nearby") == Some(Some("1"));
             let addresses: Vec<_> = peer
                 .addrs()
                 .iter()
                 .map(|(ip, port)| SocketAddr::new(*ip, *port))
-                .filter(|a| a.port() != 0 && lan(a))
+                .filter(|a| other_lan_address(a, &own_ips))
                 .take(32)
                 .collect();
-            let _ = tx.try_send((id, addresses));
+            let _ = tx.try_send((id, addresses, nearby_pairing));
         })
         .spawn(&tokio::runtime::Handle::current())?;
     let mut routes = BTreeMap::new();
     let _ = timeout(duration, async {
-        while let Some((id, addresses)) = events.recv().await {
+        while let Some((id, addresses, nearby_pairing)) = events.recv().await {
             if addresses.is_empty() {
                 routes.remove(&id);
                 continue;
@@ -210,6 +260,7 @@ async fn browse(
                 Route {
                     endpoint: id.to_string(),
                     addresses,
+                    nearby_pairing,
                 },
             );
             if target.is_some() || routes.len() >= 256 {
@@ -317,6 +368,37 @@ impl Dial {
         }
     }
 
+    /// Call only after the user has compared the full ID of the chosen owner.
+    /// Dropping this future or the returned offer does not admit the caller.
+    pub async fn request_nearby(&self, dev: &Device, owner: EndpointId) -> Result<JoinOffer> {
+        let known = dev.roster()?;
+        ensure!(
+            known.owner == dev.id().to_string() && known.revision == 1,
+            "cannot replace an existing fleet"
+        );
+        let (endpoint, conn, routes) = self.connect(dev, owner, self.hints.clone(), PAIR).await?;
+        let session = Session {
+            conn,
+            max: MAX_FRAME,
+            endpoint: Some(endpoint),
+        };
+        loop {
+            let result = session.call("pair.nearby", json!({})).await?;
+            if result == json!({"approved":true}) {
+                return Ok(JoinOffer {
+                    dev: dev.clone(),
+                    session,
+                    routes,
+                });
+            }
+            ensure!(
+                result == json!({"pending":true}),
+                "unexpected pairing response"
+            );
+            sleep(Duration::from_millis(750)).await;
+        }
+    }
+
     pub async fn node(&self, dev: &Device, peer: EndpointId) -> Result<Session> {
         let remote = peer.to_string();
         dev.member(&remote)?;
@@ -342,6 +424,28 @@ impl Dial {
         session.max = ack.limit()?;
         dev.remember(&remote, &routes)?;
         Ok(session)
+    }
+}
+
+pub struct JoinOffer {
+    dev: Device,
+    session: Session,
+    routes: Vec<SocketAddr>,
+}
+
+impl JoinOffer {
+    pub async fn finish(self) -> Result<Roster> {
+        let owner = self.session.peer();
+        ensure!(
+            self.dev.roster()?.revision == 1,
+            "fleet changed during review"
+        );
+        let result = self.session.call("pair.finish", json!({})).await?;
+        let roster: Roster = serde_json::from_value(result)?;
+        self.dev.enroll(&owner, &roster)?;
+        self.dev.remember(&owner, &self.routes)?;
+        self.session.close().await;
+        Ok(roster)
     }
 }
 
@@ -395,20 +499,58 @@ impl Session {
         };
         if session.conn.alpn() == PAIR {
             // No runtime operation can be dispatched over a pairing connection.
+            let mut ticket = None;
+            let mut manual = None;
+            let mut approved = false;
             loop {
                 let (mut tx, mut rx) = timeout(HANDSHAKE, session.conn.accept_bi()).await??;
-                let (kind, req) = read_request(&mut rx, MAX_FRAME).await?;
-                ensure!(
-                    kind == CONTROL && req.method == "pair.request",
-                    "pairing required"
-                );
-                let params: PairRequest = serde_json::from_value(req.params)?;
-                let value = match dev.pair(remote, &params.credential) {
-                    Ok(Some(roster)) => wire::success(&req.id, serde_json::to_value(roster)?),
-                    Ok(None) => wire::success(&req.id, json!({"pending":true})),
-                    Err(_) => wire::failure(&req.id, "DENIED"),
+                let (kind, req) = read_request(&mut rx, 1024).await?;
+                ensure!(kind == CONTROL, "pairing required");
+                let mut failure = "DENIED";
+                let result = (|| -> Result<Value> {
+                    match req.method.as_str() {
+                        "pair.request" if ticket.is_none() => {
+                            let params: PairRequest = serde_json::from_value(req.params)?;
+                            // One invitation or one nearby request per connection.
+                            let credential =
+                                manual.get_or_insert_with(|| params.credential.clone());
+                            ensure!(*credential == params.credential, "invitation changed");
+                            match dev.pair(remote, credential)? {
+                                Some(roster) => Ok(serde_json::to_value(roster)?),
+                                None => Ok(json!({"pending":true})),
+                            }
+                        }
+                        "pair.nearby"
+                            if manual.is_none() && !approved && req.params == json!({}) =>
+                        {
+                            failure = "NOT_READY";
+                            if ticket.is_none() {
+                                ticket = Some(Ticket::begin(dev, remote)?);
+                            }
+                            match ticket.as_ref().unwrap().poll()? {
+                                Some(true) => {
+                                    approved = true;
+                                    Ok(json!({"approved":true}))
+                                }
+                                Some(false) => {
+                                    failure = "DENIED";
+                                    bail!("pairing declined");
+                                }
+                                None => Ok(json!({"pending":true})),
+                            }
+                        }
+                        "pair.finish" if approved && req.params == json!({}) => {
+                            Ok(serde_json::to_value(ticket.as_ref().unwrap().finish()?)?)
+                        }
+                        _ => bail!("pairing required"),
+                    }
+                })();
+                let value = match result {
+                    Ok(result) => wire::success(&req.id, result),
+                    Err(_) => wire::failure(&req.id, failure),
                 };
-                let pending = value["result"]["pending"] == true;
+                let pending =
+                    value["result"]["pending"] == true || value["result"]["approved"] == true;
                 reply(&mut tx, &value, MAX_FRAME).await?;
                 if !pending {
                     let _ = timeout(HANDSHAKE, tx.stopped()).await;
@@ -519,6 +661,25 @@ pub async fn reply(stream: &mut SendStream, value: &Value, max: usize) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_excludes_this_hosts_interfaces_regardless_of_port_or_encoding() {
+        let local = BTreeSet::from(["192.168.0.9".parse().unwrap(), "fd01::33".parse().unwrap()]);
+        for addr in [
+            "192.168.0.9:1",
+            "192.168.0.9:65535",
+            "[::ffff:192.168.0.9]:4554",
+            "[fd01::33]:123",
+            "127.0.0.1:1500",
+            "[::1]:500",
+            "192.168.0.10:0",
+        ] {
+            assert!(!other_lan_address(&addr.parse().unwrap(), &local), "{addr}");
+        }
+        for addr in ["192.168.0.10:1", "[fd01::34]:123"] {
+            assert!(other_lan_address(&addr.parse().unwrap(), &local), "{addr}");
+        }
+    }
+
     #[test]
     fn only_private_routes_and_no_overlay_in_lan_announcements() {
         for addr in [

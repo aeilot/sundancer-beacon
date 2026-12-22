@@ -14,7 +14,7 @@ sundancer node discover --seconds 3
 
 The first command prints the local public endpoint ID. Discovery shows candidates on the network. Compare the **full ID** using a channel you trust before approving membership. Names such as `@arch` are local shortcuts and an IP address can change.
 
-The [interactive pairing guide](../../docs/quick-start.md#pair-once) uses an invitation that expires in five minutes. The owner confirms the joining device before it is admitted. A shell invitation made with `fleet invite --for ID` pre-approves that specific identity. Always exchange invitations privately and enter them at the receiving prompt. Never paste them into an issue, script or shell argument.
+In [interactive pairing](../../docs/quick-start.md#pair-once), open `/pair` on both devices, select the owner on the joining device and verify both IDs before confirming. Only the owner can admit a new member. Nearby approval expires in five minutes and never creates a grant. Use **M** for manual invitations. A shell invitation made with `fleet invite --for ID` preapproves that specific identity. Always exchange invitations privately and enter them at the receiving prompt. Never paste them into an issue, script or shell argument.
 
 ## Connect without multicast
 

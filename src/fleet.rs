@@ -17,6 +17,10 @@ use std::{
     time::Duration,
 };
 
+mod nearby;
+pub(crate) use nearby::Ticket;
+pub use nearby::{NearbyRequest, PairWindow};
+
 #[derive(Clone)]
 pub struct Device {
     home: PathBuf,
@@ -94,9 +98,15 @@ impl Invitation {
         let invite: Self =
             wire::decode(&bytes).map_err(|_| anyhow::anyhow!("invalid invitation"))?;
         ensure!(
-            invite.owner.parse::<EndpointId>().is_ok()
+            invite
+                .owner
+                .parse::<EndpointId>()
+                .is_ok_and(|id| id.to_string() == invite.owner)
                 && invite.addresses.len() <= 32
-                && invite.credential.len() == 43,
+                && invite.credential.len() == 43
+                && B64
+                    .decode(&invite.credential)
+                    .is_ok_and(|value| value.len() == 32),
             "invalid invitation"
         );
         ensure!(invite.expires_ms > now_ms(), "invitation expired");
@@ -201,13 +211,40 @@ impl Device {
         self.secret.clone()
     }
 
-    pub(crate) fn lease(&self) -> Result<File> {
-        let file = OpenOptions::new()
+    /// A local listener can be starting, stopped, or alive with an
+    /// unresponsive control socket. Only report stopped if its lease is free.
+    pub fn listener_active(&self) -> Result<bool> {
+        let file = self.listener_file()?;
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Serialize changes to the default worker independently from its listener.
+    pub fn lifecycle_lease(&self) -> Result<File> {
+        let file = self.lock_file("node-lifecycle.lock")?;
+        file.try_lock()
+            .context("another local worker change is in progress")?;
+        Ok(file)
+    }
+
+    fn listener_file(&self) -> Result<File> {
+        self.lock_file("listener.lock")
+    }
+
+    fn lock_file(&self, name: &str) -> Result<File> {
+        Ok(OpenOptions::new()
             .mode(0o600)
             .create(true)
             .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.home.join("listener.lock"))?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.home.join(name))?)
+    }
+
+    pub(crate) fn lease(&self) -> Result<File> {
+        let file = self.listener_file()?;
         file.try_lock()
             .context("a node is already serving this device")?;
         Ok(file)
@@ -354,15 +391,7 @@ impl Device {
             tx.commit()?;
             return Ok(None);
         }
-        let mut roster = current(&tx)?;
-        ensure!(roster.owner == self.id().to_string(), "not an authority");
-        if !roster.members.contains_key(&peer) {
-            ensure!(roster.members.len() < 256, "fleet at capacity");
-            roster.revision += 1;
-            roster.members.insert(peer, roster.revision);
-            roster.sign(&self.secret)?;
-            save(&tx, &roster)?;
-        }
+        let roster = self.admit(&tx, peer)?;
         let n = tx.execute(
             "DELETE FROM invitations WHERE digest=?1 AND expires_ms>?2",
             params![digest.as_slice(), now_ms()],
@@ -370,6 +399,20 @@ impl Device {
         ensure!(n == 1, "expired invitation");
         tx.commit()?;
         Ok(Some(roster))
+    }
+
+    fn admit(&self, tx: &rusqlite::Transaction<'_>, peer: String) -> Result<Roster> {
+        let mut roster = current(tx)?;
+        ensure!(roster.owner == self.id().to_string(), "not an authority");
+        ensure!(peer != roster.owner, "cannot join this device to itself");
+        if !roster.members.contains_key(&peer) {
+            ensure!(roster.members.len() < 256, "fleet at capacity");
+            roster.revision += 1;
+            roster.members.insert(peer, roster.revision);
+            roster.sign(&self.secret)?;
+            save(tx, &roster)?;
+        }
+        Ok(roster)
     }
 
     pub fn remove(&self, peer: EndpointId) -> Result<()> {
@@ -397,15 +440,15 @@ impl Device {
         next.verify(owner)?;
         let local = self.id().to_string();
         ensure!(
-            next.members.contains_key(&local),
-            "device missing from signed roster"
+            owner != local && next.members.contains_key(&local),
+            "expected a different owner and this device in the signed roster"
         );
         let mut db = connect(&self.home)?;
         let tx = db.transaction_with_behavior(Immediate)?;
         let old = current(&tx)?;
         ensure!(
             (old.owner == local && old.revision == 1)
-                || (old.owner == owner && next.revision >= old.revision),
+                || (old.owner == owner && (next.revision > old.revision || *next == old)),
             "cannot replace an existing fleet"
         );
         save(&tx, next)?;
