@@ -268,7 +268,9 @@ impl Device {
     pub fn remember(&self, peer: &str, hints: &[SocketAddr]) -> Result<()> {
         ensure!(hints.len() <= 32, "too many routes");
         connect(&self.home)?.execute(
-            "INSERT OR REPLACE INTO routes VALUES(?1,?2)",
+            "INSERT INTO routes(peer, addresses) VALUES(?1, ?2)
+             ON CONFLICT(peer) DO UPDATE SET addresses = excluded.addresses
+             WHERE routes.addresses <> excluded.addresses",
             params![peer, serde_json::to_string(&hints)?],
         )?;
         Ok(())
@@ -477,5 +479,32 @@ impl Device {
             "not a member"
         );
         Ok(known)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembering_unchanged_routes_does_not_rewrite_the_database() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dev = Device::open(&home.path().join("node"))?;
+        let peer = dev.id().to_string();
+        let first = "127.0.0.1:1001".parse::<SocketAddr>()?;
+        let second = "[::1]:1002".parse::<SocketAddr>()?;
+        dev.remember(&peer, &[first, second])?;
+        let db = connect(&dev.home)?;
+        let version = || db.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0));
+        let before = version()?;
+        dev.remember(&peer, &[first, second])?;
+        assert_eq!(before, version()?);
+        assert_eq!(dev.routes(&peer)?, [first, second]);
+        dev.remember(&peer, &[second, first])?;
+        assert_ne!(before, version()?);
+        assert_eq!(dev.routes(&peer)?, [second, first]);
+        dev.remember(&peer, &[])?;
+        assert!(dev.routes(&peer)?.is_empty());
+        Ok(())
     }
 }
